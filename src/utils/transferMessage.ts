@@ -13,6 +13,7 @@ import {
 } from "discord.js";
 import { fetchAllMessages } from "./FetchAllMessages";
 import { getFirstButtonCustomId } from "./getFirstButtonCustomId";
+import { getTransferDestinationIds } from "./getTransferDestinationIds";
 import { splitMessage } from "./SplitMessage";
 import { openMessage } from "../commands/slashcommands/open";
 import { client } from "../bot";
@@ -77,11 +78,18 @@ export const transferMessage = async (
     if (message.author.id !== client.user?.id) {
         newMessageOptions.components = []; //自分以外のメッセージはcomponentsを削除
     } else if (customId?.startsWith("transfer")) {
-        const [, destinationId] = customId.split(/[;:,]/);
-        const destinationChannel = updates?.find(({ before }) => before.id == destinationId)?.after;
+        const destinationIds = getTransferDestinationIds(message);
+        const updatedChannels = destinationIds.map(id => updates?.find(({ before }) => before.id == id)?.after);
 
-        if (destinationChannel) {
-            newMessageOptions = { ...newMessageOptions, ...buildTransferMessage(destinationChannel) };
+        // 1つでも差し替え先があれば、転送ボタンを作り直す (差し替え先がないものは元のチャンネルのまま)
+        if (updatedChannels.some(channel => channel)) {
+            const destinations = destinationIds
+                .map((id, index) => updatedChannels[index] ?? message.guild?.channels.cache.get(id))
+                .filter((channel): channel is GuildChannel => channel !== undefined);
+            newMessageOptions = {
+                ...newMessageOptions,
+                ...buildTransferMessage(destinations),
+            };
         }
     } else if (customId?.startsWith("open")) {
         const [, channelId, mentionableId] = customId.split(/[;:,]/);
@@ -89,7 +97,10 @@ export const transferMessage = async (
         const mentionable =
             message.guild?.roles.cache.get(mentionableId) ?? message.guild?.members.cache.get(mentionableId);
         if (targetChannel && mentionable) {
-            newMessageOptions = { ...newMessageOptions, ...openMessage(targetChannel, mentionable) };
+            newMessageOptions = {
+                ...newMessageOptions,
+                ...openMessage(targetChannel, mentionable),
+            };
         }
     } else if (customId?.startsWith("poll")) {
         const [, pollId, _] = customId.split(/[;:,]/);
@@ -119,7 +130,7 @@ export const transferMessage = async (
 
         if (!options?.noReaction) {
             await Promise.all(
-                [...message.reactions.cache.keys()].map(reaction => newMessage.react(reaction).catch(() => { }))
+                [...message.reactions.cache.keys()].map(reaction => newMessage.react(reaction).catch(() => {}))
             );
         }
         const { thread } = message;

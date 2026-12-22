@@ -22,10 +22,11 @@ export default new SelectMenu({
             )
         ),
     execute: async ({ interaction }) => {
-        for await (const id of interaction.values) {
-            const destination = interaction.guild?.channels.cache.get(id);
-            if (!destination?.isTextBased()) continue;
-            await sendTransferMessage(interaction, destination);
-        }
+        // 選んだチャンネルをまとめて、1つの転送ボタンにする
+        const destinations = interaction.values
+            .map(id => interaction.guild?.channels.cache.get(id))
+            .filter((channel): channel is GuildTextBasedChannel => channel?.isTextBased() ?? false);
+        if (destinations.length === 0) return;
+        await sendTransferMessage(interaction, destinations);
     },
 });

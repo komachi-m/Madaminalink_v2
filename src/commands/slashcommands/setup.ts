@@ -1,4 +1,13 @@
-import { Guild, SlashCommandBuilder, GuildMember, ChannelType, PermissionFlagsBits, TextChannel } from "discord.js";
+import {
+    Guild,
+    SlashCommandBuilder,
+    GuildMember,
+    ChannelType,
+    PermissionFlagsBits,
+    OverwriteResolvable,
+    CategoryChannel,
+    Role,
+} from "discord.js";
 import { SlashCommand } from "../../structures/SlashCommand";
 import { reply } from "../../utils/Reply";
 
@@ -9,74 +18,78 @@ export default new SlashCommand({
         .setDMPermission(false)
         .setDefaultMemberPermissions(0)
         .addStringOption(option => option.setName("シナリオ名").setDescription("シナリオ名").setRequired(true))
-        .addIntegerOption(option =>
-            option.setName("プレイヤー数").setDescription("プレイヤー数").setRequired(true).setMinValue(0)
+        .addStringOption(option =>
+            option
+                .setName("pl名")
+                .setDescription("PL名をスペース区切りで入力してください(例: A男 B子 C様 D殿)")
+                .setRequired(true)
         )
-        .addIntegerOption(option =>
-            option.setName("密談チャンネル数").setDescription("密談チャンネル数").setRequired(true).setMinValue(0)
+        .addStringOption(option =>
+            option
+                .setName("済ロールを作成")
+                .setDescription("「済_シナリオ名」のロールを作成するかどうか(チャンネルへの割り当てはありません)")
+                .setRequired(true)
+                .addChoices({ name: "はい", value: "true" }, { name: "いいえ", value: "false" })
         )
         .addRoleOption(option =>
             option
                 .setName("ロールの作成位置")
                 .setDescription("指定したロールの下に新規ロール作成します")
                 .setRequired(false)
-        )
-        .addStringOption(option =>
-            option
-                .setName("個別ロールを作成しない")
-                .setDescription("個別のチャンネルは作られますがロールは作成されません")
-                .setRequired(false)
-                .addChoices({ name: "はい", value: "true" }, { name: "いいえ", value: "false" })
-        )
-        .addStringOption(option =>
-            option
-                .setName("キャラ名を指定")
-                .setDescription("キャラクターの名前をスペース区切りで入力してください")
-                .setRequired(false)
         ) as SlashCommandBuilder,
 
     execute: async ({ interaction, args }) => {
         const guild = interaction.guild as Guild;
         const Bot = guild.members.me as GuildMember;
-        const everyone = guild?.roles.everyone;
+        const everyone = guild.roles.everyone;
         const title = args.getString("シナリオ名", true);
-        const playerCount = args.getInteger("プレイヤー数", true);
-        const privateCount = args.getInteger("密談チャンネル数", true);
-        const isCreateIndividualRole = !(args.getString("個別ロールを作成しない") === "true");
-        const characters =
-            args.getString("キャラ名を指定")?.split(/[ 　,、]/) ?? [...Array(playerCount)].map((_, i) => `PC${i + 1}`);
+        const plNames = args
+            .getString("pl名", true)
+            .split(/[ \u3000,、]/)
+            .filter(name => name.length > 0);
+        const isCreateClearedRole = args.getString("済ロールを作成", true) === "true";
+        const { position } = args.getRole("ロールの作成位置") ?? everyone;
 
-        const role = args.getRole("ロールの作成位置") ?? everyone;
+        if (plNames.length === 0) return reply(interaction, "PL名を入力してください");
 
-        const { position } = role;
-
-        if (playerCount + privateCount + 5 >= 50)
-            return reply(interaction, "カテゴリーに入り切りません\nチャンネル数を減らしてください");
-        if (characters.length !== playerCount) return reply(interaction, "プレイヤー数とキャラクター数が一致しません");
+        // カテゴリー内のチャンネル数: 連絡, 共通情報, 解説, GM壁打ち + PL用チャンネル
+        const channelsInCategory = 4 + plNames.length;
+        if (channelsInCategory >= 50) return reply(interaction, "カテゴリーに入り切りません\nPL数を減らしてください");
 
         // 3秒以内に応答しないとインタラクションが失効するため、API呼び出しより先に保留する
         await interaction.deferReply({ ephemeral: true });
 
-        // カテゴリ, 一般, 共通情報, 観戦, 解説, 全体会議, 個別チャンネル(playerCount), 密談場所(privateCount))
+        // カテゴリ + カテゴリー内のチャンネル
         // スレッドはチャンネル数の上限に含まれないため除外する
         const channelCount = guild.channels.cache.filter(channel => !channel.isThread()).size;
-        if (6 + playerCount + privateCount + channelCount > 500) {
+        if (1 + channelsInCategory + channelCount > 500) {
             const error = new Error("Maximum number of guild channels reached (500)") as any;
             error.code = 30013;
             throw error;
         }
 
-        const GM = await guild.roles.create({ name: `${title} GM`, position });
-        const PL = await guild.roles.create({ name: `${title} PL`, position });
-        const SP = await guild.roles.create({ name: `${title} 観戦`, position });
+        // ロール(権限はDiscordの新規ロールのデフォルトのまま)
+        const scenarioRole = await guild.roles.create({ name: title, position });
+        const spectatorRole = await guild.roles.create({ name: `観戦_${title}`, position });
+        const plRoles: Role[] = [];
+        for (const name of plNames) {
+            plRoles.push(await guild.roles.create({ name, position }));
+        }
+        if (isCreateClearedRole) {
+            await guild.roles.create({ name: `済_${title}`, position });
+        }
 
         const invisible = {
-            //見れない
-            deny: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.Connect],
+            // 見れない
+            deny: [PermissionFlagsBits.ViewChannel],
         };
-        const visible = {
-            // 見れるけど書き込めない
-            allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.Connect],
+        const readOnly = {
+            // 見れるし、リアクションもできるが、書き込めない
+            allow: [
+                PermissionFlagsBits.ViewChannel,
+                PermissionFlagsBits.ReadMessageHistory,
+                PermissionFlagsBits.AddReactions,
+            ],
             deny: [
                 PermissionFlagsBits.SendMessages,
                 PermissionFlagsBits.CreatePublicThreads,
@@ -85,86 +98,48 @@ export default new SlashCommand({
             ],
         };
         const writable = {
-            allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.Connect],
-        }; //書き込める
+            // 書き込める
+            allow: [
+                PermissionFlagsBits.ViewChannel,
+                PermissionFlagsBits.ReadMessageHistory,
+                PermissionFlagsBits.SendMessages,
+                PermissionFlagsBits.AddReactions,
+            ],
+        };
 
-        const defaultPerm = [
+        const defaultPerm: OverwriteResolvable[] = [
             { id: everyone.id, ...invisible },
             { id: Bot.id, ...writable },
-            { id: GM.id, ...writable },
         ];
 
         const category = await guild.channels.create({
             name: title,
             type: ChannelType.GuildCategory,
-            permissionOverwrites: [...defaultPerm, { id: PL.id, ...invisible }, { id: SP.id, ...visible }],
+            permissionOverwrites: defaultPerm,
         });
 
-        await Promise.all([
+        const createTextChannel = (name: string, permissions: OverwriteResolvable[]) =>
             guild.channels.create({
-                name: "一般",
+                name,
                 type: ChannelType.GuildText,
-                parent: category,
-                permissionOverwrites: [...defaultPerm, { id: PL.id, ...writable }, { id: SP.id, ...writable }],
-            }),
+                parent: category as CategoryChannel,
+                permissionOverwrites: [...defaultPerm, ...permissions],
+            });
 
-            guild.channels.create({
-                name: "共通情報",
-                type: ChannelType.GuildText,
-                parent: category,
-                permissionOverwrites: [...defaultPerm, { id: PL.id, ...visible }, { id: SP.id, ...visible }],
-            }),
+        // 並び順を保つため、1つずつ順番に作成する
+        await createTextChannel("連絡", [{ id: scenarioRole.id, ...writable }]);
+        await createTextChannel("共通情報", [{ id: scenarioRole.id, ...readOnly }]);
+        await createTextChannel("解説", [{ id: spectatorRole.id, ...readOnly }]);
 
-            guild.channels.create({
-                name: "観戦",
-                type: ChannelType.GuildText,
-                parent: category,
-                permissionOverwrites: [...defaultPerm, { id: PL.id, ...invisible }, { id: SP.id, ...writable }],
-            }),
+        for (const [i, name] of plNames.entries()) {
+            await createTextChannel(name, [
+                { id: plRoles[i].id, ...writable },
+                { id: spectatorRole.id, ...writable },
+            ]);
+        }
 
-            ...(await (async () => {
-                const createIndividualChannel: Promise<TextChannel>[] = [];
+        await createTextChannel("GM壁打ち", [{ id: spectatorRole.id, ...readOnly }]);
 
-                for (const name of characters) {
-                    const perm = [...defaultPerm, { id: SP.id, ...visible }];
-                    if (isCreateIndividualRole) {
-                        const role = await guild.roles.create({ name: `${title} ${name}`, position });
-                        perm.push({ id: role.id, ...writable });
-                    }
-                    createIndividualChannel.push(
-                        guild.channels.create({
-                            name,
-                            type: ChannelType.GuildText,
-                            parent: category,
-                            permissionOverwrites: perm,
-                        })
-                    );
-                }
-                return createIndividualChannel;
-            })()),
-
-            guild.channels.create({
-                name: "解説",
-                type: ChannelType.GuildText,
-                parent: category,
-                permissionOverwrites: [...defaultPerm, { id: PL.id, ...invisible }, { id: SP.id, ...visible }],
-            }),
-            guild.channels.create({
-                name: "全体会議",
-                type: ChannelType.GuildVoice,
-                parent: category,
-                permissionOverwrites: [...defaultPerm, { id: PL.id, ...writable }, { id: SP.id, ...writable }],
-            }),
-
-            ...[...Array(privateCount)].map(async (_, i) =>
-                guild.channels.create({
-                    name: `密談場所${i + 1}`,
-                    type: ChannelType.GuildVoice,
-                    parent: category,
-                    permissionOverwrites: [...defaultPerm, { id: PL.id, ...writable }, { id: SP.id, ...writable }],
-                })
-            ),
-        ]);
         await reply(interaction, `「${title}」の作成が完了しました`);
     },
 });
